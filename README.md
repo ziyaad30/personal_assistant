@@ -1,62 +1,54 @@
 # Personal Assistant
 
-## Pocket TTS Flask streaming interface
+A local Flask chat interface that connects to the PhotoReady chat completions API and Pocket TTS.
 
-A small Flask interface for the Pocket TTS voice state in `miles_4.safetensors`.
+## Features
 
-### Features
+- Conversational chat with streamed assistant text.
+- Pocket TTS speaks completed sentences while the assistant continues generating its reply.
+- Browser audio playback; no desktop audio playback dependency.
+- Edit any previous user message. The edited message replaces the old one and all later conversation messages are discarded before the new answer is generated.
+- Per-browser conversation history, with the system prompt sent separately on every API request.
+- Dark, left-aligned interface with a sidebar and a bottom composer (no default centered landing-page layout).
+- One active response at a time because the Pocket TTS model is shared.
 
-- Loads the Pocket TTS model and voice once at startup.
-- Streams generated audio chunks to the browser for playback while synthesis is running.
-- Splits text into sentences with NLTK while protecting single-letter initials such as `Alexander G. Bell` and `J. R. R. Tolkien`.
-- Writes a 16-bit mono `output.wav` while streaming.
-- Replaces the previous `output.wav` only after a successful generation; failed generations leave the previous file intact.
-- Allows only one generation at a time because the model instance is shared.
+## Setup (Windows / PowerShell)
 
-### Files
-
-- `app.py` — Flask application and browser interface.
-- `requirements.txt` — Python package requirements.
-- `miles_4.safetensors` — your local voice state (not committed).
-- `output.wav` — generated audio (not committed).
-
-### Setup (Windows / PowerShell)
-
-Use the Python environment in which Pocket TTS and its PyTorch backend are installed. Install a PyTorch build compatible with your CUDA setup if it is not already installed, then:
+Use the Python environment where Pocket TTS and a compatible PyTorch backend are installed. Install a CUDA-compatible PyTorch build if needed, then:
 
 ```powershell
 pip install -r requirements.txt
 python -c "import nltk; nltk.download('punkt'); nltk.download('punkt_tab')"
 ```
 
-Place `miles_4.safetensors` beside `app.py`, then start the server:
+Place your `miles_4.safetensors` voice state beside `assistant_app.py`.
+
+Start the app:
 
 ```powershell
-python app.py
+python assistant_app.py
 ```
 
-Open [http://127.0.0.1:5000](http://127.0.0.1:5000).
+Open [http://127.0.0.1:7000](http://127.0.0.1:7000).
 
-### Configuration
-
-The defaults preserve the supplied script's settings:
-
-- Device: `cuda`
-- Temperature: `0.7`
-- Sampler decode steps: `5`
-- EOS threshold: `-3.0`
-- Frames after EOS: `5`
-- Voice: `./miles_4.safetensors`
-- Output: `./output.wav`
-
-Optional environment variables:
+## Configuration
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `TTS_VOICE_PATH` | `miles_4.safetensors` beside app.py | Voice-state file |
-| `TTS_OUTPUT_PATH` | `output.wav` beside app.py | Output WAV path |
+| `TTS_VOICE_PATH` | `miles_4.safetensors` beside assistant_app.py | Pocket TTS voice state |
 | `TTS_DEVICE` | `cuda` | PyTorch device |
 | `FLASK_HOST` | `127.0.0.1` | Flask bind address |
-| `FLASK_PORT` | `5000` | Flask port |
+| `FLASK_PORT` | `7000` | Flask port |
+| `CHAT_MODEL` | `meta-llama/llama-3.3-70b-instruct` | Chat model |
+| `PHOTO_READY_API_KEY` | unset | Optional Bearer token, if your API account requires one |
+| `FLASK_SECRET_KEY` | random per process | Flask session-cookie signing key |
 
-The server is configured with Flask debug mode and the reloader disabled. It is intended for local use, not direct public deployment.
+The API endpoint and conversational system prompt are defined in `assistant_app.py`. The app uses the supplied PhotoReady request format and does not assume an API key is required.
+
+## Notes
+
+- The voice file is intentionally not committed to Git.
+- The system prompt is included as both the first message and the top-level `system` field, matching the supplied client.
+- Chat history is held in server memory and is lost when the Flask process restarts.
+- The development server runs with debug mode and the reloader disabled. Keep it bound to localhost unless you deliberately configure secure remote access.
+- See [NOTES.md](NOTES.md) for implementation status and the remaining test checklist.
