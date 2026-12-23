@@ -629,7 +629,7 @@ function ensureAudio(sampleRate) {
         audioContext = new AudioContext({ sampleRate });
         nextAudioTime = audioContext.currentTime + 0.12;
     }
-    if (audioContext.state === "suspended") audioContext.resume();
+    if (audioContext.state === "suspended") audioContext.resume().catch(() => {});
 }
 
 function playAudioBase64(encoded, sampleRate) {
@@ -687,6 +687,14 @@ async function sendMessage() {
     let assistantText = "";
 
     try {
+        // Create/resume audio synchronously inside the Send-button gesture.
+        // Creating it only after the first network response can trigger browser autoplay blocking.
+        try {
+            ensureAudio(sampleRate);
+        } catch (audioError) {
+            console.warn("Audio playback could not be initialised:", audioError);
+        }
+
         const response = await fetch("/chat", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
