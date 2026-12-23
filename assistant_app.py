@@ -714,6 +714,9 @@ let busy = false;
 let audioContext = null;
 let nextAudioTime = 0;
 let activeSources = [];
+let chatItems = [];
+let chatActionBusy = false;
+let chatListRefreshId = 0;
 
 function scrollToBottom() {
     const pane = document.getElementById("chatScroll");
@@ -904,8 +907,9 @@ function cancelEdit() {
 
 function setBusy(value) {
     busy = value;
-    newChatBtn.disabled = value || history.length === 0;
+    newChatBtn.disabled = value || chatActionBusy || history.length === 0;
     sendBtn.disabled = value;
+    renderChatList();
     promptEl.disabled = value;
     stateLabel.textContent = value ? "Responding…" : "Ready";
     if (value) sendLabel.textContent = "Working";
@@ -1083,8 +1087,9 @@ async function sendMessage() {
 }
 
 function renderChatList(chats) {
+    if (chats) chatItems = chats;
     chatListEl.replaceChildren();
-    for (const chat of chats || []) {
+    for (const chat of chatItems) {
         const row = document.createElement("div");
         row.className = "chat-row";
 
@@ -1093,6 +1098,7 @@ function renderChatList(chats) {
         openButton.className = "chat-item" + (chat.chat_id === activeChatId ? " active" : "");
         openButton.textContent = chat.title || "New chat";
         openButton.title = openButton.textContent;
+        openButton.disabled = busy || chatActionBusy;
         openButton.addEventListener("click", () => selectChat(chat.chat_id));
 
         const deleteButton = document.createElement("button");
@@ -1101,7 +1107,7 @@ function renderChatList(chats) {
         deleteButton.textContent = "×";
         deleteButton.title = "Delete this chat";
         deleteButton.setAttribute("aria-label", "Delete chat: " + (chat.title || "New chat"));
-        deleteButton.disabled = busy;
+        deleteButton.disabled = busy || chatActionBusy;
         deleteButton.addEventListener("click", () => deleteChat(chat.chat_id, chat.title || "New chat"));
 
         row.append(openButton, deleteButton);
@@ -1109,22 +1115,34 @@ function renderChatList(chats) {
     }
 }
 
+function setChatActionBusy(value) {
+    chatActionBusy = value;
+    renderChatList();
+    if (value) stateLabel.textContent = "Updating chats…";
+    else if (!busy) stateLabel.textContent = "Ready";
+}
+
 async function refreshChatList() {
+    const requestId = ++chatListRefreshId;
     try {
-        const response = await fetch("/chats");
+        const response = await fetch("/chats", { cache: "no-store" });
         if (!response.ok) throw new Error("Could not load saved chats.");
         const data = await response.json();
-        renderChatList(data.chats);
+        if (requestId === chatListRefreshId) renderChatList(data.chats || []);
     } catch (error) {
-        console.error(error);
-        errorEl.textContent = error.message;
+        if (requestId === chatListRefreshId) {
+            console.error(error);
+            errorEl.textContent = error.message;
+        }
     }
 }
 
 async function deleteChat(chatId, title) {
-    if (busy || !chatId) return;
+    if (busy || chatActionBusy || !chatId) return;
     if (!window.confirm('Delete "' + title + '" permanently? This cannot be undone.')) return;
 
+    setChatActionBusy(true);
+    errorEl.textContent = "";
     try {
         const response = await fetch("/chats/delete", {
             method: "POST",
@@ -1134,13 +1152,11 @@ async function deleteChat(chatId, title) {
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || "Could not delete that chat.");
 
+        // The server atomically selects or creates the replacement chat.
         if (chatId === activeChatId) {
-            const replacement = await fetch("/chats/new", { method: "POST" });
-            const newData = await replacement.json();
-            if (!replacement.ok) throw new Error(newData.error || "Chat deleted, but a new chat could not be opened.");
-            activeChatId = newData.chat_id;
-            history = [];
-            chatTitleEl.textContent = "/ New conversation";
+            activeChatId = data.active_chat.chat_id;
+            history = data.active_chat.history || [];
+            chatTitleEl.textContent = "/ " + (data.active_chat.title || "New conversation");
             promptEl.value = "";
             cancelEdit();
             renderHistory();
@@ -1149,11 +1165,15 @@ async function deleteChat(chatId, title) {
     } catch (error) {
         errorEl.textContent = error.message;
         await refreshChatList();
+    } finally {
+        setChatActionBusy(false);
+        await refreshChatList();
     }
 }
 
 async function selectChat(chatId) {
-    if (busy || !chatId || chatId === activeChatId) return;
+    if (busy || chatActionBusy || !chatId || chatId === activeChatId) return;
+    setChatActionBusy(true);
     try {
         const response = await fetch("/chats/select", {
             method: "POST",
@@ -1169,15 +1189,18 @@ async function selectChat(chatId) {
         promptEl.value = "";
         errorEl.textContent = "";
         renderHistory();
-        await refreshChatList();
     } catch (error) {
         errorEl.textContent = error.message;
+    } finally {
+        setChatActionBusy(false);
+        await refreshChatList();
     }
 }
 
 async function createNewChat() {
     // A blank conversation is already open; do not create another one.
-    if (busy || history.length === 0) return;
+    if (busy || chatActionBusy || history.length === 0) return;
+    setChatActionBusy(true);
     try {
         const response = await fetch("/chats/new", { method: "POST" });
         const data = await response.json();
@@ -1189,10 +1212,12 @@ async function createNewChat() {
         errorEl.textContent = "";
         cancelEdit();
         renderHistory();
-        await refreshChatList();
         promptEl.focus();
     } catch (error) {
         errorEl.textContent = error.message;
+    } finally {
+        setChatActionBusy(false);
+        await refreshChatList();
     }
 }
 
@@ -1285,11 +1310,54 @@ def delete_chat_route():
     chat_id = data.get("chat_id")
     if not isinstance(chat_id, str) or not chat_id:
         return jsonify({"error": "Invalid chat selection."}), 400
+
+    import time
+
     with database_lock, database_connection() as connection:
-        cursor = connection.execute("DELETE FROM conversations WHERE chat_id = ?", (chat_id,))
+        cursor = connection.execute(
+            "DELETE FROM conversations WHERE chat_id = ?", (chat_id,)
+        )
         if cursor.rowcount == 0:
             return jsonify({"error": "That conversation could not be found."}), 404
-    return jsonify({"ok": True})
+
+        # Keep the browser session valid. If its active chat was deleted,
+        # select the newest remaining conversation, or create one if none remain.
+        active_chat = None
+        if session.get("chat_id") == chat_id:
+            row = connection.execute(
+                """SELECT chat_id, title, messages
+                   FROM conversations ORDER BY updated_at DESC LIMIT 1"""
+            ).fetchone()
+
+            if row is None:
+                replacement_id = secrets.token_urlsafe(24)
+                now = time.time()
+                connection.execute(
+                    """INSERT INTO conversations
+                       (chat_id, title, messages, created_at, updated_at)
+                       VALUES (?, 'New chat', '[]', ?, ?)""",
+                    (replacement_id, now, now),
+                )
+                active_chat = {
+                    "chat_id": replacement_id,
+                    "title": "New chat",
+                    "history": [],
+                }
+            else:
+                active_chat = {
+                    "chat_id": row["chat_id"],
+                    "title": row["title"],
+                    "history": json.loads(row["messages"]),
+                }
+
+            session["chat_id"] = active_chat["chat_id"]
+
+    return jsonify({
+        "ok": True,
+        "deleted_chat_id": chat_id,
+        "active_chat": active_chat,
+        "chats": list_chats(),
+    })
 
 
 @app.post("/chats/select")
