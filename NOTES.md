@@ -27,6 +27,7 @@ The previous standalone Pocket TTS page is being replaced by the chat applicatio
 - [x] Added browser playback through the Web Audio API.
 - [x] Added per-browser in-memory chat history.
 - [x] Added editing of previous user messages. Editing truncates that user message's previous answer and every later message, then requests a replacement answer.
+- [x] Made edits transactional: if the replacement API request fails, the previous conversation branch is restored instead of being lost.
 - [x] Added a single-response lock because the Pocket TTS model instance is shared.
 - [x] Added optional `PHOTO_READY_API_KEY`, `CHAT_MODEL`, `TTS_VOICE_PATH`, `TTS_DEVICE`, `FLASK_HOST`, `FLASK_PORT`, and `FLASK_SECRET_KEY` environment settings.
 - [x] Added `requests` to requirements.
@@ -59,6 +60,6 @@ The previous standalone Pocket TTS page is being replaced by the chat applicatio
 - The supplied API example did not include authentication. An optional Bearer token environment variable is supported, but confirm whether the PhotoReady account requires it.
 - The current implementation serializes chat responses because speech uses one shared Pocket TTS model. This is intentional for stability.
 - Browser audio streaming and actual GPU synthesis have not yet been runtime-tested in this environment.
-- Review edit behavior after an upstream API failure. The browser retains the user's edited text, but the server truncates the old branch when the edit request begins.
+- [ ] Verify edit rollback in the browser when the upstream API request fails.
 - Consider a visible Stop/Cancel response control and a New Chat action.
 - Consider persistent chat storage only if requested; do not introduce a database without a reason.
