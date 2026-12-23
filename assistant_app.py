@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
 import tempfile
 import threading
 import unicodedata
@@ -24,6 +25,7 @@ from pocket_tts import TTSModel
 BASE_DIR = Path(__file__).resolve().parent
 VOICE_PATH = Path(os.environ.get("TTS_VOICE_PATH", BASE_DIR / "miles_4.safetensors"))
 OUTPUT_PATH = Path(os.environ.get("TTS_OUTPUT_PATH", BASE_DIR / "output.wav"))
+DATABASE_PATH = Path(os.environ.get("CHAT_DATABASE_PATH", BASE_DIR / "assistant_chats.sqlite3"))
 
 API_URL = "https://api.photoready.ai/chat/v1/completions"
 API_MODEL = os.environ.get("CHAT_MODEL", "meta-llama/llama-3.3-70b-instruct")
@@ -36,7 +38,7 @@ SYSTEM_PROMPT = (
     "natural, human-like conversations. When responding, sound conversational, concise, and emotionally "
     "engaging — professional yet approachable. Never mention that you are an AI model; instead, act as "
     "a built-in smart assistant. If a question is unrelated to the app, still provide accurate and helpful "
-    "information. "
+    "information. Do not use exclamation marks in your replies; use calm wording and periods instead. "
 )
 
 TTS_DEVICE = os.environ.get("TTS_DEVICE", "cuda")
@@ -60,9 +62,31 @@ app.secret_key = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
 app.logger.setLevel(logging.INFO)
 
-# Session histories live in this process. The browser only holds an opaque ID.
-chat_sessions = {}
-chat_sessions_lock = threading.Lock()
+# Conversations are stored in SQLite so they survive page reloads and app restarts.
+database_lock = threading.Lock()
+
+
+def database_connection():
+    connection = sqlite3.connect(DATABASE_PATH, timeout=30)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def initialize_database():
+    DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with database_lock, database_connection() as connection:
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS conversations (
+                chat_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT 'New chat',
+                messages TEXT NOT NULL DEFAULT '[]',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )"""
+        )
+
+
+initialize_database()
 
 # The shared Pocket TTS model is used by one response at a time.
 tts_lock = threading.Lock()
@@ -95,14 +119,60 @@ app.logger.info("Pocket TTS ready (device=%s, sample_rate=%s)", TTS_DEVICE, SAMP
 # Chat session helpers
 # ---------------------------------------------------------------------
 
-def get_chat_history():
-    chat_id = session.get("chat_id")
-    if not chat_id:
-        chat_id = secrets.token_urlsafe(24)
-        session["chat_id"] = chat_id
+def create_chat():
+    import time
+    chat_id = secrets.token_urlsafe(24)
+    now = time.time()
+    with database_lock, database_connection() as connection:
+        connection.execute(
+            "INSERT INTO conversations (chat_id, title, messages, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (chat_id, "New chat", "[]", now, now),
+        )
+    return chat_id
 
-    with chat_sessions_lock:
-        return chat_sessions.setdefault(chat_id, [])
+
+def get_active_chat_id():
+    chat_id = session.get("chat_id")
+    if chat_id:
+        with database_lock, database_connection() as connection:
+            row = connection.execute("SELECT 1 FROM conversations WHERE chat_id = ?", (chat_id,)).fetchone()
+        if row:
+            return chat_id
+    chat_id = create_chat()
+    session["chat_id"] = chat_id
+    return chat_id
+
+
+def get_chat_history(chat_id=None):
+    chat_id = chat_id or get_active_chat_id()
+    with database_lock, database_connection() as connection:
+        row = connection.execute("SELECT messages FROM conversations WHERE chat_id = ?", (chat_id,)).fetchone()
+    return json.loads(row["messages"]) if row else []
+
+
+def save_chat_history(chat_id, messages, first_prompt=None):
+    import time
+    now = time.time()
+    title = (first_prompt or "").strip().replace("\\n", " ")[:60] or "New chat"
+    with database_lock, database_connection() as connection:
+        connection.execute(
+            """UPDATE conversations
+               SET messages = ?,
+                   title = CASE WHEN title = 'New chat' THEN ? ELSE title END,
+                   updated_at = ?
+               WHERE chat_id = ?""",
+            (json.dumps(messages, ensure_ascii=False), title, now, chat_id),
+        )
+        row = connection.execute("SELECT title FROM conversations WHERE chat_id = ?", (chat_id,)).fetchone()
+    return row["title"] if row else title
+
+
+def list_chats():
+    with database_lock, database_connection() as connection:
+        rows = connection.execute(
+            "SELECT chat_id, title, updated_at FROM conversations ORDER BY updated_at DESC"
+        ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def extract_chunk(event):
@@ -147,7 +217,7 @@ def sse_event(event_type, **payload):
 
 
 def get_session_messages():
-    return get_chat_history()
+    return get_chat_history(get_active_chat_id())
 
 
 # ---------------------------------------------------------------------
@@ -169,6 +239,7 @@ def clean_text_for_tts(text):
     }
     for old, new in replacements.items():
         text = text.replace(old, new)
+    text = text.replace("!", ".")
     text = text.replace("**", "").replace("*", "")
     text = re.sub(r"^#+\s*(.*)$", r"\1.", text, flags=re.MULTILINE)
     text = re.sub(r"^\s*[\d.+-]+\s*", "", text, flags=re.MULTILINE)
@@ -226,8 +297,8 @@ def write_audio_to_wav(wav_file, audio_bytes):
 
 def stream_assistant_reply(prompt, edit_index=None, wav_file=None):
     # Work on a copy so a failed API request does not destroy the existing branch.
-    stored_history = get_session_messages()
-    history = list(stored_history)
+    chat_id = get_active_chat_id()
+    history = get_chat_history(chat_id)
 
     if edit_index is not None:
         if not isinstance(edit_index, int) or edit_index < 0 or edit_index >= len(history):
@@ -273,6 +344,8 @@ def stream_assistant_reply(prompt, edit_index=None, wav_file=None):
                     choices = result.get("choices") or []
                     message = (choices[0].get("message") or {}) if choices else {}
                 full_text = message.get("content", "") if isinstance(message, dict) else ""
+                if isinstance(full_text, str):
+                    full_text = full_text.replace("!", ".")
                 if not isinstance(full_text, str) or not full_text:
                     raise RuntimeError("The chat API returned JSON without message content.")
                 assistant_text = full_text
@@ -296,6 +369,7 @@ def stream_assistant_reply(prompt, edit_index=None, wav_file=None):
                     chunk = extract_chunk(event)
                     if not chunk:
                         continue
+                    chunk = chunk.replace("!", ".")
 
                     assistant_text += chunk
                     speech_buffer += chunk
@@ -333,8 +407,8 @@ def stream_assistant_reply(prompt, edit_index=None, wav_file=None):
         history.append({"role": "user", "content": prompt})
         history.append({"role": "assistant", "content": assistant_text})
         del history[:-MAX_HISTORY]
-        stored_history[:] = history
-        yield sse_event("done", history=history)
+        title = save_chat_history(chat_id, history, prompt)
+        yield sse_event("done", history=history, chat_id=chat_id, title=title)
         return True
 
     except requests.RequestException as exc:
