@@ -826,16 +826,17 @@ def chat_route():
         return jsonify({"error": "The assistant is already responding. Please wait."}), 409
 
     def generate():
-        OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        file_descriptor, temporary_name = tempfile.mkstemp(
-            prefix=".output_",
-            suffix=".tmp.wav",
-            dir=str(OUTPUT_PATH.parent),
-        )
-        os.close(file_descriptor)
-        temporary_wav = Path(temporary_name)
-
+        temporary_wav = None
         try:
+            OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+            file_descriptor, temporary_name = tempfile.mkstemp(
+                prefix=".output_",
+                suffix=".tmp.wav",
+                dir=str(OUTPUT_PATH.parent),
+            )
+            os.close(file_descriptor)
+            temporary_wav = Path(temporary_name)
+
             succeeded = False
             frame_count = 0
 
@@ -853,7 +854,8 @@ def chat_route():
                 app.logger.info("Saved assistant speech to %s", OUTPUT_PATH)
                 yield sse_event("saved", filename=OUTPUT_PATH.name)
         finally:
-            temporary_wav.unlink(missing_ok=True)
+            if temporary_wav is not None:
+                temporary_wav.unlink(missing_ok=True)
             tts_lock.release()
 
     return Response(
