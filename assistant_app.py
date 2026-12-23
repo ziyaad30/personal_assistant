@@ -493,9 +493,13 @@ body {
 .chat-sidebar-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
 .new-chat-btn { white-space: nowrap; }
 .chat-list { display: flex; flex-direction: column; gap: 4px; max-height: 48vh; overflow-y: auto; margin-bottom: 12px; }
-.chat-item { width: 100%; padding: 8px 9px; overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; color: #aeb6c2; background: transparent; border: 1px solid transparent; border-radius: 7px; font: inherit; font-size: 12px; cursor: pointer; }
+.chat-row { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.chat-item { flex: 1 1 auto; min-width: 0; padding: 8px 9px; overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; color: #aeb6c2; background: transparent; border: 1px solid transparent; border-radius: 7px; font: inherit; font-size: 12px; cursor: pointer; }
 .chat-item:hover { color: #e4e8ee; background: #20242a; }
 .chat-item.active { color: #e5ebf3; background: #252c35; border-color: #394554; }
+.chat-delete { flex: 0 0 29px; width: 29px; height: 29px; padding: 0; color: #8993a0; background: transparent; border: 1px solid transparent; border-radius: 7px; font: inherit; cursor: pointer; }
+.chat-delete:hover { color: #f0a3a3; background: #342326; border-color: #59383c; }
+.chat-delete:disabled { opacity: .45; cursor: wait; }
 .chat-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 34px 24px 24px; }
 .messages { width: min(850px, 100%); margin: 0 auto; }
 .welcome { padding: 8vh 0 5vh; max-width: 620px; }
@@ -895,24 +899,73 @@ async function sendMessage() {
     }
 }
 
+function renderChatList(chats) {
+    chatListEl.replaceChildren();
+    for (const chat of chats || []) {
+        const row = document.createElement("div");
+        row.className = "chat-row";
+
+        const openButton = document.createElement("button");
+        openButton.type = "button";
+        openButton.className = "chat-item" + (chat.chat_id === activeChatId ? " active" : "");
+        openButton.textContent = chat.title || "New chat";
+        openButton.title = openButton.textContent;
+        openButton.addEventListener("click", () => selectChat(chat.chat_id));
+
+        const deleteButton = document.createElement("button");
+        deleteButton.type = "button";
+        deleteButton.className = "chat-delete";
+        deleteButton.textContent = "×";
+        deleteButton.title = "Delete this chat";
+        deleteButton.setAttribute("aria-label", "Delete chat: " + (chat.title || "New chat"));
+        deleteButton.disabled = busy;
+        deleteButton.addEventListener("click", () => deleteChat(chat.chat_id, chat.title || "New chat"));
+
+        row.append(openButton, deleteButton);
+        chatListEl.appendChild(row);
+    }
+}
+
 async function refreshChatList() {
     try {
         const response = await fetch("/chats");
         if (!response.ok) throw new Error("Could not load saved chats.");
         const data = await response.json();
-        chatListEl.replaceChildren();
-        for (const chat of data.chats || []) {
-            const button = document.createElement("button");
-            button.type = "button";
-            button.className = "chat-item" + (chat.chat_id === activeChatId ? " active" : "");
-            button.textContent = chat.title || "New chat";
-            button.title = button.textContent;
-            button.addEventListener("click", () => selectChat(chat.chat_id));
-            chatListEl.appendChild(button);
-        }
+        renderChatList(data.chats);
     } catch (error) {
         console.error(error);
         errorEl.textContent = error.message;
+    }
+}
+
+async function deleteChat(chatId, title) {
+    if (busy || !chatId) return;
+    if (!window.confirm('Delete "' + title + '" permanently? This cannot be undone.')) return;
+
+    try {
+        const response = await fetch("/chats/delete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ chat_id: chatId })
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "Could not delete that chat.");
+
+        if (chatId === activeChatId) {
+            const replacement = await fetch("/chats/new", { method: "POST" });
+            const newData = await replacement.json();
+            if (!replacement.ok) throw new Error(newData.error || "Chat deleted, but a new chat could not be opened.");
+            activeChatId = newData.chat_id;
+            history = [];
+            chatTitleEl.textContent = "/ New conversation";
+            promptEl.value = "";
+            cancelEdit();
+            renderHistory();
+        }
+        await refreshChatList();
+    } catch (error) {
+        errorEl.textContent = error.message;
+        await refreshChatList();
     }
 }
 
@@ -973,16 +1026,7 @@ async function loadInitialChat() {
         chatTitleEl.textContent = "/ " + (data.title || "New conversation");
         renderHistory();
         const chatsData = await chatsResponse.json();
-        chatListEl.replaceChildren();
-        for (const chat of chatsData.chats || []) {
-            const button = document.createElement("button");
-            button.type = "button";
-            button.className = "chat-item" + (chat.chat_id === activeChatId ? " active" : "");
-            button.textContent = chat.title || "New chat";
-            button.title = button.textContent;
-            button.addEventListener("click", () => selectChat(chat.chat_id));
-            chatListEl.appendChild(button);
-        }
+        renderChatList(chatsData.chats);
         ready = true;
         stateLabel.textContent = "Ready";
         sendBtn.disabled = false;
@@ -1035,6 +1079,19 @@ def new_chat_route():
     chat_id = create_chat()
     session["chat_id"] = chat_id
     return jsonify({"chat_id": chat_id, "title": "New chat", "history": []})
+
+
+@app.post("/chats/delete")
+def delete_chat_route():
+    data = request.get_json(silent=True) or {}
+    chat_id = data.get("chat_id")
+    if not isinstance(chat_id, str) or not chat_id:
+        return jsonify({"error": "Invalid chat selection."}), 400
+    with database_lock, database_connection() as connection:
+        cursor = connection.execute("DELETE FROM conversations WHERE chat_id = ?", (chat_id,))
+        if cursor.rowcount == 0:
+            return jsonify({"error": "That conversation could not be found."}), 404
+    return jsonify({"ok": True})
 
 
 @app.post("/chats/select")
