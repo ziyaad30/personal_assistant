@@ -831,18 +831,30 @@ def chat_route():
     if not tts_lock.acquire(blocking=False):
         return jsonify({"error": "The assistant is already responding. Please wait."}), 409
 
-    def generate():
-        temporary_wav = None
-        try:
-            OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-            file_descriptor, temporary_name = tempfile.mkstemp(
-                prefix=".output_",
-                suffix=".tmp.wav",
-                dir=str(OUTPUT_PATH.parent),
-            )
-            os.close(file_descriptor)
-            temporary_wav = Path(temporary_name)
+    # Prepare the WAV before returning the streaming response. If the output
+    # directory or temporary file cannot be created, report a useful HTTP error
+    # instead of letting an exception escape from the first generator iteration.
+    temporary_wav = None
+    try:
+        OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        file_descriptor, temporary_name = tempfile.mkstemp(
+            prefix=".output_",
+            suffix=".tmp.wav",
+            dir=str(OUTPUT_PATH.parent),
+        )
+        os.close(file_descriptor)
+        temporary_wav = Path(temporary_name)
+    except Exception as exc:
+        tts_lock.release()
+        app.logger.exception("Could not prepare the assistant speech WAV file.")
+        return jsonify({
+            "error": "Could not prepare the speech output file.",
+            "details": str(exc),
+            "output_path": str(OUTPUT_PATH),
+        }), 500
 
+    def generate():
+        try:
             succeeded = False
             frame_count = 0
 
@@ -859,9 +871,17 @@ def chat_route():
                 os.replace(temporary_wav, OUTPUT_PATH)
                 app.logger.info("Saved assistant speech to %s", OUTPUT_PATH)
                 yield sse_event("saved", filename=OUTPUT_PATH.name)
+        except Exception as exc:
+            app.logger.exception("Unexpected failure while preparing or streaming assistant speech.")
+            yield sse_event(
+                "error",
+                message=f"Speech/output failure: {type(exc).__name__}: {exc}",
+            )
         finally:
-            if temporary_wav is not None:
+            try:
                 temporary_wav.unlink(missing_ok=True)
+            except OSError:
+                app.logger.exception("Could not remove temporary speech WAV: %s", temporary_wav)
             tts_lock.release()
 
     return Response(
