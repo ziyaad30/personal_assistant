@@ -13,7 +13,7 @@ from pathlib import Path
 import nltk
 import numpy as np
 import requests
-from flask import Flask, Response, jsonify, render_template_string, request, session
+from flask import Flask, Response, jsonify, render_template_string, request, session, stream_with_context
 from pocket_tts import TTSModel
 
 
@@ -884,8 +884,10 @@ def chat_route():
                 app.logger.exception("Could not remove temporary speech WAV: %s", temporary_wav)
             tts_lock.release()
 
+    # The generator accesses Flask's session while it is being consumed.
+    # Keep the originating request context active for the entire SSE response.
     return Response(
-        generate(),
+        stream_with_context(generate()),
         mimetype="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-store",
