@@ -456,16 +456,17 @@ PAGE = r"""
     --assistant: #202329;
 }
 * { box-sizing: border-box; }
-html, body { height: 100%; }
+html, body { height: 100%; overflow: hidden; }
 body {
     margin: 0;
     background: var(--page);
     color: var(--text);
     font: 15px/1.55 Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
 }
-.shell { display: grid; grid-template-columns: 248px minmax(0, 1fr); min-height: 100vh; }
+.shell { display: grid; grid-template-columns: 248px minmax(0, 1fr); height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; }
 .sidebar {
     display: flex; flex-direction: column; gap: 24px;
+    min-height: 0; overflow-y: auto;
     padding: 25px 18px; background: #14161a; border-right: 1px solid #292d34;
 }
 .brand { display: flex; align-items: center; gap: 11px; font-size: 16px; font-weight: 650; letter-spacing: .01em; }
@@ -479,7 +480,7 @@ body {
 .sidebar-bottom { margin-top: auto; padding-top: 18px; border-top: 1px solid #292d34; }
 .connection { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: #7b9d88; }
-.main { display: flex; flex-direction: column; min-width: 0; min-height: 100vh; }
+.main { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; overflow: hidden; }
 .topbar {
     height: 65px; flex: 0 0 65px; display: flex; align-items: center;
     justify-content: space-between; padding: 0 34px; border-bottom: 1px solid #292d34;
@@ -493,7 +494,7 @@ body {
 .chat-item { width: 100%; padding: 8px 9px; overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; color: #aeb6c2; background: transparent; border: 1px solid transparent; border-radius: 7px; font: inherit; font-size: 12px; cursor: pointer; }
 .chat-item:hover { color: #e4e8ee; background: #20242a; }
 .chat-item.active { color: #e5ebf3; background: #252c35; border-color: #394554; }
-.chat-scroll { flex: 1; overflow-y: auto; padding: 34px 24px 24px; }
+.chat-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 34px 24px 24px; }
 .messages { width: min(850px, 100%); margin: 0 auto; }
 .welcome { padding: 8vh 0 5vh; max-width: 620px; }
 .welcome-kicker { color: var(--accent); font-size: 12px; font-weight: 650; letter-spacing: .12em; text-transform: uppercase; }
@@ -520,7 +521,7 @@ body {
 }
 .small-btn:hover { color: #e3e8ef; border-color: #68778a; }
 .typing { color: var(--muted); font-size: 13px; }
-.composer-wrap { padding: 12px 24px 22px; }
+.composer-wrap { flex: 0 0 auto; padding: 12px 24px 22px; }
 .composer { width: min(850px, 100%); margin: 0 auto; }
 .composer-box {
     padding: 12px 13px 10px; background: #22252b; border: 1px solid #414752;
