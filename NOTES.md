@@ -25,11 +25,12 @@ The previous standalone Pocket TTS page is being replaced by the chat applicatio
 - [x] Added Pocket TTS speech generation for completed sentences while the assistant response is streaming.
 - [x] Reused the existing Pocket TTS configuration: CUDA by default, temperature 0.7, sampler decode steps 5, EOS threshold -3.0, frames after EOS 5, voice state `miles_4.safetensors`.
 - [x] Added browser playback through the Web Audio API.
+- [x] Preserved the earlier `output.wav` behavior: spoken audio is written to a temporary WAV and replaces the previous output only after a complete successful response.
 - [x] Added per-browser in-memory chat history.
 - [x] Added editing of previous user messages. Editing truncates that user message's previous answer and every later message, then requests a replacement answer.
 - [x] Made edits transactional: if the replacement API request fails, the previous conversation branch is restored instead of being lost.
 - [x] Added a single-response lock because the Pocket TTS model instance is shared.
-- [x] Added optional `PHOTO_READY_API_KEY`, `CHAT_MODEL`, `TTS_VOICE_PATH`, `TTS_DEVICE`, `FLASK_HOST`, `FLASK_PORT`, and `FLASK_SECRET_KEY` environment settings.
+- [x] Added optional `PHOTO_READY_API_KEY`, `CHAT_MODEL`, `TTS_VOICE_PATH`, `TTS_OUTPUT_PATH`, `TTS_DEVICE`, `FLASK_HOST`, `FLASK_PORT`, and `FLASK_SECRET_KEY` environment settings.
 - [x] Added `requests` to requirements.
 - [x] Kept voice/model files out of Git.
 
@@ -48,6 +49,7 @@ The previous standalone Pocket TTS page is being replaced by the chat applicatio
 - [ ] Start with `python assistant_app.py` and confirm it listens on port 7000.
 - [ ] Send a short prompt and verify text streams into the chat.
 - [ ] Verify spoken audio starts sentence-by-sentence before the full reply has completed.
+- [ ] Verify `output.wav` is replaced after a successful spoken response and preserved after a failed or interrupted response.
 - [ ] Verify multiple sentences, abbreviations, and names containing initials (for example, `Alexander G. Bell`).
 - [ ] Edit an earlier user message and verify its old assistant reply and every later message disappear and are replaced.
 - [ ] Verify a failed API request is shown in the UI and does not append a false assistant answer.
