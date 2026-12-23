@@ -478,6 +478,12 @@ body {
 }
 .top-title { font-size: 14px; font-weight: 600; }
 .top-subtitle { color: var(--muted); font-size: 12px; }
+.chat-sidebar-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.new-chat-btn { white-space: nowrap; }
+.chat-list { display: flex; flex-direction: column; gap: 4px; max-height: 48vh; overflow-y: auto; margin-bottom: 12px; }
+.chat-item { width: 100%; padding: 8px 9px; overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; color: #aeb6c2; background: transparent; border: 1px solid transparent; border-radius: 7px; font: inherit; font-size: 12px; cursor: pointer; }
+.chat-item:hover { color: #e4e8ee; background: #20242a; }
+.chat-item.active { color: #e5ebf3; background: #252c35; border-color: #394554; }
 .chat-scroll { flex: 1; overflow-y: auto; padding: 34px 24px 24px; }
 .messages { width: min(850px, 100%); margin: 0 auto; }
 .welcome { padding: 8vh 0 5vh; max-width: 620px; }
@@ -548,9 +554,13 @@ textarea::placeholder { color: #7f8792; }
             <div class="side-label">Workspace</div>
             <p class="side-note">A private conversational space. Ask a question, think something through, or have a response read aloud as it arrives.</p>
         </div>
-        <div>
-            <div class="side-label">Conversation</div>
-            <p class="side-note">Edit an earlier message to branch the conversation from that point. Later messages will be removed.</p>
+        <div class="chat-sidebar-section">
+            <div class="chat-sidebar-heading">
+                <div class="side-label">Chats</div>
+                <button class="small-btn new-chat-btn" id="newChat" type="button">+ New chat</button>
+            </div>
+            <div class="chat-list" id="chatList"></div>
+            <p class="side-note">Select a saved conversation to continue it. Editing an earlier message branches from that point.</p>
         </div>
         <div class="sidebar-bottom">
             <div class="connection"><span class="dot"></span> Chat and voice services configured</div>
@@ -559,7 +569,7 @@ textarea::placeholder { color: #7f8792; }
 
     <section class="main">
         <header class="topbar">
-            <div class="top-title">Assistant <span class="top-subtitle">/ New conversation</span></div>
+            <div class="top-title">Assistant <span class="top-subtitle" id="chatTitle">/ New conversation</span></div>
             <div class="top-subtitle" id="stateLabel">Ready</div>
         </header>
 
@@ -598,8 +608,13 @@ const sendLabel = document.getElementById("sendLabel");
 const stateLabel = document.getElementById("stateLabel");
 const errorEl = document.getElementById("error");
 const editingNote = document.getElementById("editingNote");
+const chatListEl = document.getElementById("chatList");
+const newChatBtn = document.getElementById("newChat");
+const chatTitleEl = document.getElementById("chatTitle");
 
 let history = [];
+let activeChatId = null;
+let ready = false;
 let editingIndex = null;
 let busy = false;
 let audioContext = null;
@@ -731,7 +746,7 @@ function playAudioBase64(encoded, sampleRate) {
 
 async function sendMessage() {
     const prompt = promptEl.value.trim();
-    if (!prompt || busy) return;
+    if (!ready || !prompt || busy) return;
 
     errorEl.textContent = "";
     stopSpeech();
@@ -820,6 +835,9 @@ async function sendMessage() {
                     throw new Error(event.message || "The assistant could not complete the response.");
                 } else if (event.type === "done") {
                     history = event.history || [];
+                    activeChatId = event.chat_id || activeChatId;
+                    chatTitleEl.textContent = "/ " + (event.title || "New conversation");
+                    refreshChatList();
                 } else if (event.type === "saved") {
                     stateLabel.textContent = "Audio saved";
                 }
@@ -865,6 +883,104 @@ async function sendMessage() {
     }
 }
 
+async function refreshChatList() {
+    try {
+        const response = await fetch("/chats");
+        if (!response.ok) throw new Error("Could not load saved chats.");
+        const data = await response.json();
+        chatListEl.replaceChildren();
+        for (const chat of data.chats || []) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "chat-item" + (chat.chat_id === activeChatId ? " active" : "");
+            button.textContent = chat.title || "New chat";
+            button.title = button.textContent;
+            button.addEventListener("click", () => selectChat(chat.chat_id));
+            chatListEl.appendChild(button);
+        }
+    } catch (error) {
+        console.error(error);
+        errorEl.textContent = error.message;
+    }
+}
+
+async function selectChat(chatId) {
+    if (busy || !chatId || chatId === activeChatId) return;
+    try {
+        const response = await fetch("/chats/select", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ chat_id: chatId })
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "Could not open that chat.");
+        activeChatId = data.chat_id;
+        history = data.history || [];
+        chatTitleEl.textContent = "/ " + (data.title || "New conversation");
+        cancelEdit();
+        promptEl.value = "";
+        errorEl.textContent = "";
+        renderHistory();
+        await refreshChatList();
+    } catch (error) {
+        errorEl.textContent = error.message;
+    }
+}
+
+async function createNewChat() {
+    if (busy) return;
+    try {
+        const response = await fetch("/chats/new", { method: "POST" });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "Could not create a new chat.");
+        activeChatId = data.chat_id;
+        history = [];
+        chatTitleEl.textContent = "/ New conversation";
+        promptEl.value = "";
+        errorEl.textContent = "";
+        cancelEdit();
+        renderHistory();
+        await refreshChatList();
+        promptEl.focus();
+    } catch (error) {
+        errorEl.textContent = error.message;
+    }
+}
+
+async function loadInitialChat() {
+    try {
+        stateLabel.textContent = "Loading chats…";
+        const [historyResponse, chatsResponse] = await Promise.all([
+            fetch("/history"),
+            fetch("/chats")
+        ]);
+        if (!historyResponse.ok || !chatsResponse.ok) throw new Error("Could not load saved conversations.");
+        const data = await historyResponse.json();
+        activeChatId = data.chat_id;
+        history = data.history || [];
+        chatTitleEl.textContent = "/ " + (data.title || "New conversation");
+        renderHistory();
+        const chatsData = await chatsResponse.json();
+        chatListEl.replaceChildren();
+        for (const chat of chatsData.chats || []) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "chat-item" + (chat.chat_id === activeChatId ? " active" : "");
+            button.textContent = chat.title || "New chat";
+            button.title = button.textContent;
+            button.addEventListener("click", () => selectChat(chat.chat_id));
+            chatListEl.appendChild(button);
+        }
+        ready = true;
+        stateLabel.textContent = "Ready";
+        sendBtn.disabled = false;
+    } catch (error) {
+        stateLabel.textContent = "History unavailable";
+        errorEl.textContent = error.message;
+    }
+}
+
+newChatBtn.addEventListener("click", createNewChat);
 sendBtn.addEventListener("click", sendMessage);
 promptEl.addEventListener("keydown", event => {
     if (event.key === "Enter" && !event.shiftKey) {
@@ -872,6 +988,7 @@ promptEl.addEventListener("keydown", event => {
         sendMessage();
     }
 });
+loadInitialChat();
 </script>
 </body>
 </html>
