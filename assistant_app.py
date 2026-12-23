@@ -1,0 +1,835 @@
+import base64
+import json
+import logging
+import os
+import re
+import secrets
+import threading
+import unicodedata
+from pathlib import Path
+
+import nltk
+import numpy as np
+import requests
+from flask import Flask, Response, jsonify, render_template_string, request, session
+from pocket_tts import TTSModel
+
+
+# ---------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------
+
+BASE_DIR = Path(__file__).resolve().parent
+VOICE_PATH = Path(os.environ.get("TTS_VOICE_PATH", BASE_DIR / "miles_4.safetensors"))
+
+API_URL = "https://api.photoready.ai/chat/v1/completions"
+API_MODEL = os.environ.get("CHAT_MODEL", "meta-llama/llama-3.3-70b-instruct")
+API_TIMEOUT = (15, 180)
+MAX_HISTORY = 20  # Number of user/assistant messages retained for the next request.
+
+SYSTEM_PROMPT = (
+    "You are Chatbot Assistant from AI Chat — an intelligent, friendly, and helpful in-app companion. "
+    "Your main goal is to assist users with their questions, guide them to useful tools, and provide "
+    "natural, human-like conversations. When responding, sound conversational, concise, and emotionally "
+    "engaging — professional yet approachable. Never mention that you are an AI model; instead, act as "
+    "a built-in smart assistant. If a question is unrelated to the app, still provide accurate and helpful "
+    "information. "
+)
+
+TTS_DEVICE = os.environ.get("TTS_DEVICE", "cuda")
+TTS_TEMPERATURE = 0.7
+TTS_SAMPLER_DECODE_STEPS = 5
+TTS_EOS_THRESHOLD = -3.0
+FRAMES_AFTER_EOS = 5
+
+HOST = os.environ.get("FLASK_HOST", "127.0.0.1")
+PORT = int(os.environ.get("FLASK_PORT", "7000"))
+
+HEADERS = {
+    "User-Agent": "okhttp/5.3.2",
+    "Accept-Encoding": "gzip",
+    "Content-Type": "application/json",
+    "Accept": "text/event-stream",
+}
+if os.environ.get("PHOTO_READY_API_KEY"):
+    HEADERS["Authorization"] = f"Bearer {os.environ['PHOTO_READY_API_KEY']}"
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
+app.logger.setLevel(logging.INFO)
+
+# Session histories live in this process. The browser only holds an opaque ID.
+chat_sessions = {}
+chat_sessions_lock = threading.Lock()
+
+# The shared Pocket TTS model is used by one response at a time.
+tts_lock = threading.Lock()
+
+
+# ---------------------------------------------------------------------
+# Pocket TTS startup
+# ---------------------------------------------------------------------
+
+if not VOICE_PATH.is_file():
+    raise FileNotFoundError(
+        f"Voice state not found: {VOICE_PATH}\n"
+        "Place miles_4.safetensors beside assistant_app.py or set TTS_VOICE_PATH."
+    )
+
+app.logger.info("Loading Pocket TTS model...")
+tts_model = TTSModel.load_model(
+    temp=TTS_TEMPERATURE,
+    sampler_decode_steps=TTS_SAMPLER_DECODE_STEPS,
+    eos_threshold=TTS_EOS_THRESHOLD,
+)
+tts_model.to(TTS_DEVICE)
+app.logger.info("Loading voice state from %s", VOICE_PATH)
+voice_state = tts_model.get_state_for_audio_prompt(str(VOICE_PATH))
+SAMPLE_RATE = int(tts_model.sample_rate)
+app.logger.info("Pocket TTS ready (device=%s, sample_rate=%s)", TTS_DEVICE, SAMPLE_RATE)
+
+
+# ---------------------------------------------------------------------
+# Chat session helpers
+# ---------------------------------------------------------------------
+
+def get_chat_history():
+    chat_id = session.get("chat_id")
+    if not chat_id:
+        chat_id = secrets.token_urlsafe(24)
+        session["chat_id"] = chat_id
+
+    with chat_sessions_lock:
+        return chat_sessions.setdefault(chat_id, [])
+
+
+def extract_chunk(event):
+    """Accept the common OpenAI-compatible and provider-specific SSE shapes."""
+    try:
+        choices = event.get("choices")
+        if choices:
+            choice = choices[0]
+            delta = choice.get("delta") or choice.get("message") or {}
+            content = delta.get("content")
+            if isinstance(content, str):
+                return content
+            if isinstance(content, list):
+                parts = [
+                    item.get("text", "")
+                    for item in content
+                    if isinstance(item, dict) and item.get("type") in ("text", "output_text")
+                ]
+                return "".join(parts) or None
+    except (AttributeError, IndexError, KeyError, TypeError):
+        pass
+
+    message = event.get("message")
+    if isinstance(message, dict) and isinstance(message.get("content"), str):
+        return message["content"]
+
+    data = event.get("data")
+    if isinstance(data, dict):
+        message = data.get("message")
+        if isinstance(message, dict) and isinstance(message.get("content"), str):
+            return message["content"]
+
+    for key in ("content", "text", "response"):
+        if isinstance(event.get(key), str):
+            return event[key]
+    return None
+
+
+def sse_event(event_type, **payload):
+    body = {"type": event_type, **payload}
+    return f"data: {json.dumps(body, ensure_ascii=False)}\n\n"
+
+
+def get_session_messages():
+    return get_chat_history()
+
+
+# ---------------------------------------------------------------------
+# Text cleanup and streaming sentence detection for speech
+# ---------------------------------------------------------------------
+
+INITIAL_MARKER = "ZZZINITIALDOTTOKENZZZ"
+
+
+def clean_text_for_tts(text):
+    def uppercase_emphasis(match):
+        return match.group(1).upper()
+
+    text = re.sub(r"\*([^*]+)\*", uppercase_emphasis, text)
+    text = unicodedata.normalize("NFKC", text)
+    replacements = {
+        "‘": "'", "’": "'", "“": '"', "”": '"',
+        "–": "-", "—": "-", "…": "...",
+    }
+    for old, new in replacements.items():
+        text = text.replace(old, new)
+    text = text.replace("**", "").replace("*", "")
+    text = re.sub(r"^#+\s*(.*)$", r"\1.", text, flags=re.MULTILINE)
+    text = re.sub(r"^\s*[\d.+-]+\s*", "", text, flags=re.MULTILINE)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def split_complete_sentences(buffer, final=False):
+    """Return complete sentences while protecting initials such as 'G. Bell'."""
+    protected = re.sub(
+        r"(?<!\w)([A-Z])\.(?=\s)",
+        lambda match: match.group(1) + INITIAL_MARKER,
+        buffer,
+    )
+    pieces = re.split(r"(?<=[.!?])\s+", protected)
+    if final:
+        complete, remainder = pieces, ""
+    elif len(pieces) > 1:
+        complete, remainder = pieces[:-1], pieces[-1]
+    else:
+        complete, remainder = [], pieces[0]
+
+    complete = [
+        item.replace(INITIAL_MARKER, ".").strip()
+        for item in complete if item.strip()
+    ]
+    remainder = remainder.replace(INITIAL_MARKER, ".")
+    return complete, remainder
+
+
+def speech_chunks(sentence):
+    cleaned = clean_text_for_tts(sentence)
+    if not cleaned:
+        return
+    for chunk in tts_model.generate_audio_stream(
+        model_state=voice_state,
+        text_to_generate=cleaned,
+        frames_after_eos=FRAMES_AFTER_EOS,
+        copy_state=True,
+    ):
+        audio = chunk.detach().float().cpu().numpy()
+        audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+        if audio.size:
+            yield audio.astype("<f4", copy=False).tobytes()
+
+
+# ---------------------------------------------------------------------
+# Chat completion streaming
+# ---------------------------------------------------------------------
+
+def stream_assistant_reply(prompt, edit_index=None):
+    history = get_session_messages()
+
+    if edit_index is not None:
+        if not isinstance(edit_index, int) or edit_index < 0 or edit_index >= len(history):
+            yield sse_event("error", message="That message is no longer available to edit.")
+            return
+        if history[edit_index].get("role") != "user":
+            yield sse_event("error", message="Only your own messages can be edited.")
+            return
+        # Editing a past user message discards that message's old answer and everything after it.
+        del history[edit_index:]
+
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    messages.extend(history[-MAX_HISTORY:])
+    messages.append({"role": "user", "content": prompt})
+
+    payload = {
+        "messages": messages,
+        "system": SYSTEM_PROMPT,
+        "model": API_MODEL,
+        "streaming": True,
+    }
+
+    assistant_text = ""
+    speech_buffer = ""
+    first_audio = True
+
+    try:
+        with requests.post(
+            API_URL,
+            headers=HEADERS,
+            json=payload,
+            stream=True,
+            timeout=API_TIMEOUT,
+        ) as response:
+            response.raise_for_status()
+            response.encoding = "utf-8"
+            content_type = response.headers.get("Content-Type", "").lower()
+
+            if "application/json" in content_type:
+                result = response.json()
+                message = result.get("message") or result.get("data", {}).get("message")
+                if not isinstance(message, dict):
+                    choices = result.get("choices") or []
+                    message = (choices[0].get("message") or {}) if choices else {}
+                full_text = message.get("content", "") if isinstance(message, dict) else ""
+                if not isinstance(full_text, str) or not full_text:
+                    raise RuntimeError("The chat API returned JSON without message content.")
+                assistant_text = full_text
+                yield sse_event("text", content=full_text)
+                speech_buffer = full_text
+            else:
+                for raw_line in response.iter_lines(decode_unicode=True):
+                    if not raw_line:
+                        continue
+                    line = raw_line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_text = line[5:].strip()
+                    if data_text == "[DONE]":
+                        break
+                    try:
+                        event = json.loads(data_text)
+                    except json.JSONDecodeError:
+                        continue
+
+                    chunk = extract_chunk(event)
+                    if not chunk:
+                        continue
+
+                    assistant_text += chunk
+                    speech_buffer += chunk
+                    yield sse_event("text", content=chunk)
+
+                    complete, speech_buffer = split_complete_sentences(speech_buffer)
+                    for sentence in complete:
+                        for audio_bytes in speech_chunks(sentence):
+                            if first_audio:
+                                yield sse_event("audio_start", sample_rate=SAMPLE_RATE)
+                                first_audio = False
+                            yield sse_event(
+                                "audio",
+                                data=base64.b64encode(audio_bytes).decode("ascii"),
+                            )
+
+            # Speak the final fragment, even if it has no trailing punctuation.
+            if speech_buffer.strip():
+                for sentence in split_complete_sentences(speech_buffer, final=True)[0]:
+                    for audio_bytes in speech_chunks(sentence):
+                        if first_audio:
+                            yield sse_event("audio_start", sample_rate=SAMPLE_RATE)
+                            first_audio = False
+                        yield sse_event(
+                            "audio",
+                            data=base64.b64encode(audio_bytes).decode("ascii"),
+                        )
+
+        if not assistant_text.strip():
+            raise RuntimeError("The chat API completed without returning any text.")
+
+        # Commit the user/assistant pair only after the upstream response succeeds.
+        history.append({"role": "user", "content": prompt})
+        history.append({"role": "assistant", "content": assistant_text})
+        del history[:-MAX_HISTORY]
+        yield sse_event("done", history=history)
+
+    except requests.RequestException as exc:
+        app.logger.warning("Chat API request failed: %s", exc)
+        yield sse_event("error", message=f"Chat API request failed: {exc}")
+    except Exception as exc:
+        app.logger.exception("Chat response failed.")
+        yield sse_event("error", message=str(exc))
+
+
+# ---------------------------------------------------------------------
+# Browser chat interface
+# ---------------------------------------------------------------------
+
+PAGE = r"""
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Assistant</title>
+<style>
+:root {
+    color-scheme: dark;
+    --page: #17191d;
+    --panel: #1e2127;
+    --panel-2: #252932;
+    --line: #343943;
+    --text: #e7e9ed;
+    --muted: #969eaa;
+    --accent: #9db5d1;
+    --accent-strong: #c0d1e5;
+    --user: #293442;
+    --assistant: #202329;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+    margin: 0;
+    background: var(--page);
+    color: var(--text);
+    font: 15px/1.55 Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+.shell { display: grid; grid-template-columns: 248px minmax(0, 1fr); min-height: 100vh; }
+.sidebar {
+    display: flex; flex-direction: column; gap: 24px;
+    padding: 25px 18px; background: #14161a; border-right: 1px solid #292d34;
+}
+.brand { display: flex; align-items: center; gap: 11px; font-size: 16px; font-weight: 650; letter-spacing: .01em; }
+.brand-mark {
+    width: 31px; height: 31px; display: grid; place-items: center;
+    border: 1px solid #65778d; border-radius: 9px; color: #c4d5e8;
+    background: #26303c; font-size: 15px;
+}
+.side-label { color: #747d89; font-size: 11px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
+.side-note { color: var(--muted); font-size: 13px; line-height: 1.6; }
+.sidebar-bottom { margin-top: auto; padding-top: 18px; border-top: 1px solid #292d34; }
+.connection { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: #7b9d88; }
+.main { display: flex; flex-direction: column; min-width: 0; min-height: 100vh; }
+.topbar {
+    height: 65px; flex: 0 0 65px; display: flex; align-items: center;
+    justify-content: space-between; padding: 0 34px; border-bottom: 1px solid #292d34;
+    background: rgba(23,25,29,.92);
+}
+.top-title { font-size: 14px; font-weight: 600; }
+.top-subtitle { color: var(--muted); font-size: 12px; }
+.chat-scroll { flex: 1; overflow-y: auto; padding: 34px 24px 24px; }
+.messages { width: min(850px, 100%); margin: 0 auto; }
+.welcome { padding: 8vh 0 5vh; max-width: 620px; }
+.welcome-kicker { color: var(--accent); font-size: 12px; font-weight: 650; letter-spacing: .12em; text-transform: uppercase; }
+.welcome h1 { margin: 14px 0 10px; font-size: clamp(29px, 4vw, 43px); line-height: 1.13; letter-spacing: -.035em; font-weight: 620; }
+.welcome p { max-width: 530px; margin: 0; color: var(--muted); font-size: 15px; }
+.message { display: flex; gap: 13px; margin: 0 0 25px; align-items: flex-start; }
+.avatar {
+    flex: 0 0 30px; width: 30px; height: 30px; display: grid; place-items: center;
+    border: 1px solid #3b424d; border-radius: 9px; color: #b8c9dd; background: #29323d;
+    font-size: 11px; font-weight: 700;
+}
+.message.user .avatar { color: #d4d9df; background: #343942; border-color: #4a505b; }
+.message-content { min-width: 0; flex: 1; }
+.message-head { display: flex; align-items: center; gap: 10px; min-height: 29px; margin-bottom: 5px; }
+.message-name { color: #c7ccd4; font-size: 12px; font-weight: 650; }
+.message-body { color: #e0e2e6; overflow-wrap: anywhere; white-space: pre-wrap; }
+.message.user .message-body { display: inline-block; padding: 11px 14px; background: var(--user); border: 1px solid #384554; border-radius: 4px 12px 12px 12px; }
+.message.assistant .message-body { padding: 1px 0; }
+.message-actions { display: flex; gap: 7px; margin-top: 9px; opacity: .0; transition: opacity .15s; }
+.message:hover .message-actions, .message:focus-within .message-actions { opacity: 1; }
+.small-btn {
+    padding: 4px 8px; color: #aab3c0; background: transparent; border: 1px solid #3a404a;
+    border-radius: 6px; font: inherit; font-size: 11px; cursor: pointer;
+}
+.small-btn:hover { color: #e3e8ef; border-color: #68778a; }
+.typing { color: var(--muted); font-size: 13px; }
+.composer-wrap { padding: 12px 24px 22px; }
+.composer { width: min(850px, 100%); margin: 0 auto; }
+.composer-box {
+    padding: 12px 13px 10px; background: #22252b; border: 1px solid #414752;
+    border-radius: 13px; box-shadow: 0 12px 36px rgba(0,0,0,.14);
+}
+.composer-box:focus-within { border-color: #687b94; }
+textarea {
+    display: block; width: 100%; min-height: 58px; max-height: 190px; resize: vertical;
+    padding: 4px 5px; color: var(--text); background: transparent; border: 0; outline: 0;
+    font: 15px/1.55 inherit;
+}
+textarea::placeholder { color: #7f8792; }
+.composer-tools { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.hint { color: #858d98; font-size: 11px; }
+.send-btn {
+    display: inline-flex; align-items: center; gap: 8px; padding: 9px 15px;
+    color: #171b20; background: #c0cbd8; border: 0; border-radius: 8px;
+    font: inherit; font-size: 13px; font-weight: 700; cursor: pointer;
+}
+.send-btn:hover { background: #d4deea; }
+.send-btn:disabled { opacity: .5; cursor: wait; }
+.editing-note { display: none; margin: 0 0 8px; color: #b9c8d9; font-size: 12px; }
+.error { color: #e5a6a6; font-size: 13px; margin: 8px 0 0; }
+@media (max-width: 760px) {
+    .shell { grid-template-columns: 1fr; }
+    .sidebar { display: none; }
+    .topbar { padding: 0 18px; }
+    .chat-scroll { padding: 24px 17px; }
+    .composer-wrap { padding: 10px 14px 16px; }
+    .welcome { padding-top: 5vh; }
+    .message-actions { opacity: 1; }
+}
+</style>
+</head>
+<body>
+<div class="shell">
+    <aside class="sidebar">
+        <div class="brand"><div class="brand-mark">A</div><span>Personal Assistant</span></div>
+        <div>
+            <div class="side-label">Workspace</div>
+            <p class="side-note">A private conversational space. Ask a question, think something through, or have a response read aloud as it arrives.</p>
+        </div>
+        <div>
+            <div class="side-label">Conversation</div>
+            <p class="side-note">Edit an earlier message to branch the conversation from that point. Later messages will be removed.</p>
+        </div>
+        <div class="sidebar-bottom">
+            <div class="connection"><span class="dot"></span> Chat and voice services configured</div>
+        </div>
+    </aside>
+
+    <section class="main">
+        <header class="topbar">
+            <div class="top-title">Assistant <span class="top-subtitle">/ New conversation</span></div>
+            <div class="top-subtitle" id="stateLabel">Ready</div>
+        </header>
+
+        <div class="chat-scroll" id="chatScroll">
+            <div class="messages" id="messages">
+                <div class="welcome" id="welcome">
+                    <div class="welcome-kicker">Your assistant</div>
+                    <h1>What would you like to work through?</h1>
+                    <p>Ask naturally. Replies appear as they are generated, and the assistant can speak each completed sentence while it continues writing.</p>
+                </div>
+            </div>
+        </div>
+
+        <div class="composer-wrap">
+            <div class="composer">
+                <div class="editing-note" id="editingNote">Editing an earlier message — messages after it will be discarded.</div>
+                <div class="composer-box">
+                    <textarea id="prompt" rows="2" placeholder="Message your assistant..." aria-label="Message"></textarea>
+                    <div class="composer-tools">
+                        <span class="hint">Enter to send · Shift + Enter for a new line</span>
+                        <button class="send-btn" id="send" type="button"><span id="sendLabel">Send</span><span aria-hidden="true">↗</span></button>
+                    </div>
+                </div>
+                <div class="error" id="error" role="alert"></div>
+            </div>
+        </div>
+    </section>
+</div>
+
+<script>
+const messagesEl = document.getElementById("messages");
+const welcomeEl = document.getElementById("welcome");
+const promptEl = document.getElementById("prompt");
+const sendBtn = document.getElementById("send");
+const sendLabel = document.getElementById("sendLabel");
+const stateLabel = document.getElementById("stateLabel");
+const errorEl = document.getElementById("error");
+const editingNote = document.getElementById("editingNote");
+
+let history = [];
+let editingIndex = null;
+let busy = false;
+let audioContext = null;
+let nextAudioTime = 0;
+let activeSources = [];
+
+function scrollToBottom() {
+    const pane = document.getElementById("chatScroll");
+    pane.scrollTop = pane.scrollHeight;
+}
+
+function stopSpeech() {
+    for (const source of activeSources) {
+        try { source.stop(); } catch (_) {}
+    }
+    activeSources = [];
+    if (audioContext) {
+        audioContext.close().catch(() => {});
+        audioContext = null;
+    }
+}
+
+function makeMessage(role, content, index) {
+    const wrapper = document.createElement("article");
+    wrapper.className = "message " + role;
+
+    const avatar = document.createElement("div");
+    avatar.className = "avatar";
+    avatar.textContent = role === "user" ? "YOU" : "AI";
+
+    const inner = document.createElement("div");
+    inner.className = "message-content";
+
+    const head = document.createElement("div");
+    head.className = "message-head";
+    const name = document.createElement("span");
+    name.className = "message-name";
+    name.textContent = role === "user" ? "You" : "Assistant";
+    head.appendChild(name);
+
+    const body = document.createElement("div");
+    body.className = "message-body";
+    body.textContent = content;
+
+    inner.append(head, body);
+
+    if (role === "user") {
+        const actions = document.createElement("div");
+        actions.className = "message-actions";
+        const edit = document.createElement("button");
+        edit.className = "small-btn";
+        edit.type = "button";
+        edit.textContent = "Edit";
+        edit.addEventListener("click", () => beginEdit(index));
+        actions.appendChild(edit);
+        inner.appendChild(actions);
+    }
+
+    wrapper.append(avatar, inner);
+    messagesEl.appendChild(wrapper);
+    return body;
+}
+
+function renderHistory() {
+    messagesEl.replaceChildren();
+    if (!history.length) {
+        messagesEl.appendChild(welcomeEl);
+        return;
+    }
+    history.forEach((message, index) => makeMessage(message.role, message.content, index));
+    scrollToBottom();
+}
+
+function beginEdit(index) {
+    if (busy || !history[index] || history[index].role !== "user") return;
+    editingIndex = index;
+    promptEl.value = history[index].content;
+    editingNote.style.display = "block";
+    sendLabel.textContent = "Update";
+    promptEl.focus();
+    promptEl.setSelectionRange(promptEl.value.length, promptEl.value.length);
+}
+
+function cancelEdit() {
+    editingIndex = null;
+    editingNote.style.display = "none";
+    sendLabel.textContent = "Send";
+}
+
+function setBusy(value) {
+    busy = value;
+    sendBtn.disabled = value;
+    promptEl.disabled = value;
+    stateLabel.textContent = value ? "Responding…" : "Ready";
+    if (value) sendLabel.textContent = "Working";
+    else sendLabel.textContent = editingIndex === null ? "Send" : "Update";
+}
+
+function ensureAudio(sampleRate) {
+    if (!audioContext || audioContext.state === "closed") {
+        audioContext = new AudioContext({ sampleRate });
+        nextAudioTime = audioContext.currentTime + 0.12;
+    }
+    if (audioContext.state === "suspended") audioContext.resume();
+}
+
+function playAudioBase64(encoded, sampleRate) {
+    ensureAudio(sampleRate);
+    const binary = atob(encoded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const usable = bytes.length - (bytes.length % 4);
+    if (!usable) return;
+
+    const aligned = bytes.slice(0, usable);
+    const samples = new Float32Array(aligned.buffer, aligned.byteOffset, aligned.byteLength / 4);
+    const buffer = audioContext.createBuffer(1, samples.length, sampleRate);
+    buffer.copyToChannel(samples, 0);
+
+    const source = audioContext.createBufferSource();
+    source.buffer = buffer;
+    source.connect(audioContext.destination);
+    nextAudioTime = Math.max(nextAudioTime, audioContext.currentTime + 0.025);
+    source.start(nextAudioTime);
+    nextAudioTime += buffer.duration;
+    activeSources.push(source);
+    source.onended = () => { activeSources = activeSources.filter(item => item !== source); };
+}
+
+async function sendMessage() {
+    const prompt = promptEl.value.trim();
+    if (!prompt || busy) return;
+
+    errorEl.textContent = "";
+    stopSpeech();
+    const currentEdit = editingIndex;
+
+    if (currentEdit !== null) {
+        history = history.slice(0, currentEdit);
+        renderHistory();
+        cancelEdit();
+    }
+
+    if (welcomeEl.parentNode) welcomeEl.remove();
+    makeMessage("user", prompt, history.length);
+    const assistantBody = makeMessage("assistant", "", history.length + 1);
+    const typing = document.createElement("span");
+    typing.className = "typing";
+    typing.textContent = "Thinking…";
+    assistantBody.appendChild(typing);
+
+    promptEl.value = "";
+    setBusy(true);
+    scrollToBottom();
+
+    let sampleRate = 24000;
+    let gotText = false;
+    let assistantText = "";
+
+    try {
+        const response = await fetch("/chat", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                prompt,
+                edit_index: currentEdit
+            })
+        });
+        if (!response.ok) {
+            const message = await response.text();
+            throw new Error(message || ("HTTP " + response.status));
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        while (true) {
+            const result = await reader.read();
+            if (result.done) break;
+            buffer += decoder.decode(result.value, { stream: true });
+
+            let boundary;
+            while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+                const frame = buffer.slice(0, boundary);
+                buffer = buffer.slice(boundary + 2);
+                const dataLine = frame.split("\n").find(line => line.startsWith("data:"));
+                if (!dataLine) continue;
+
+                let event;
+                try { event = JSON.parse(dataLine.slice(5).trim()); }
+                catch (_) { continue; }
+
+                if (event.type === "text") {
+                    if (!gotText) {
+                        gotText = true;
+                        assistantBody.textContent = "";
+                    }
+                    assistantText += event.content;
+                    assistantBody.textContent = assistantText;
+                    scrollToBottom();
+                } else if (event.type === "audio_start") {
+                    sampleRate = event.sample_rate || sampleRate;
+                    ensureAudio(sampleRate);
+                    stateLabel.textContent = "Speaking and writing…";
+                } else if (event.type === "audio") {
+                    playAudioBase64(event.data, sampleRate);
+                } else if (event.type === "error") {
+                    throw new Error(event.message || "The assistant could not complete the response.");
+                } else if (event.type === "done") {
+                    history = event.history || [];
+                }
+            }
+        }
+
+        if (!gotText) throw new Error("The assistant returned no text.");
+        if (!history.length || history[history.length - 1].content !== assistantText) {
+            history.push({ role: "user", content: prompt });
+            history.push({ role: "assistant", content: assistantText });
+        }
+        renderHistory();
+
+    } catch (error) {
+        console.error(error);
+        errorEl.textContent = error.message;
+        // Keep the user's text available if the request failed.
+        promptEl.value = prompt;
+        if (!assistantText) renderHistory();
+        else assistantBody.textContent = assistantText;
+    } finally {
+        setBusy(false);
+        if (audioContext && audioContext.state !== "closed") {
+            const context = audioContext;
+            const remaining = Math.max(0, nextAudioTime - context.currentTime);
+            window.setTimeout(() => {
+                if (audioContext === context && context.state !== "closed") {
+                    context.close().catch(() => {});
+                    audioContext = null;
+                    activeSources = [];
+                }
+            }, remaining * 1000 + 250);
+        }
+        promptEl.focus();
+        scrollToBottom();
+    }
+}
+
+sendBtn.addEventListener("click", sendMessage);
+promptEl.addEventListener("keydown", event => {
+    if (event.key === "Enter" && !event.shiftKey) {
+        event.preventDefault();
+        sendMessage();
+    }
+});
+</script>
+</body>
+</html>
+"""
+
+
+# ---------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------
+
+@app.get("/")
+def index():
+    return render_template_string(PAGE)
+
+
+@app.get("/history")
+def history_route():
+    return jsonify({"history": get_session_messages()})
+
+
+@app.post("/chat")
+def chat_route():
+    data = request.get_json(silent=True) or {}
+    prompt = data.get("prompt")
+    edit_index = data.get("edit_index")
+
+    if not isinstance(prompt, str) or not prompt.strip():
+        return jsonify({"error": "Please enter a message."}), 400
+    if edit_index is not None and (not isinstance(edit_index, int) or isinstance(edit_index, bool)):
+        return jsonify({"error": "Invalid edit index."}), 400
+    if not tts_lock.acquire(blocking=False):
+        return jsonify({"error": "The assistant is already responding. Please wait."}), 409
+
+    def generate():
+        try:
+            yield from stream_assistant_reply(prompt.strip(), edit_index)
+        finally:
+            tts_lock.release()
+
+    return Response(
+        generate(),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-store",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
+
+
+@app.post("/clear")
+def clear_chat():
+    chat_id = session.get("chat_id")
+    if chat_id:
+        with chat_sessions_lock:
+            chat_sessions.pop(chat_id, None)
+    session.pop("chat_id", None)
+    return jsonify({"ok": True})
+
+
+if __name__ == "__main__":
+    app.run(
+        host=HOST,
+        port=PORT,
+        debug=False,
+        threaded=True,
+        use_reloader=False,
+    )
