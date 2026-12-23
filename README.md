@@ -7,6 +7,7 @@ A local Flask chat interface that connects to the PhotoReady chat completions AP
 - Conversational chat with streamed assistant text.
 - Pocket TTS speaks completed sentences while the assistant continues generating its reply.
 - Browser audio playback; no desktop audio playback dependency.
+- Saves the assistant's spoken response to `output.wav`, replacing the previous file only after a complete successful response.
 - Edit any previous user message. The edited message replaces the old one and all later conversation messages are discarded before the new answer is generated.
 - Per-browser conversation history, with the system prompt sent separately on every API request.
 - Dark, left-aligned interface with a sidebar and a bottom composer (no default centered landing-page layout).
@@ -36,6 +37,7 @@ Open [http://127.0.0.1:7000](http://127.0.0.1:7000).
 | Variable | Default | Purpose |
 |---|---|---|
 | `TTS_VOICE_PATH` | `miles_4.safetensors` beside assistant_app.py | Pocket TTS voice state |
+| `TTS_OUTPUT_PATH` | `output.wav` beside assistant_app.py | Saved assistant speech WAV |
 | `TTS_DEVICE` | `cuda` | PyTorch device |
 | `FLASK_HOST` | `127.0.0.1` | Flask bind address |
 | `FLASK_PORT` | `7000` | Flask port |
