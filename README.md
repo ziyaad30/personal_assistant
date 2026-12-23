@@ -26,7 +26,7 @@ Use the Python environment in which Pocket TTS and its PyTorch backend are insta
 
 ```powershell
 pip install -r requirements.txt
-python -c "import nltk; nltk.download('punkt_tab')"
+python -c "import nltk; nltk.download('punkt'); nltk.download('punkt_tab')"
 ```
 
 Place `miles_4.safetensors` beside `app.py`, then start the server:
