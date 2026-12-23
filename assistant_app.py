@@ -492,6 +492,7 @@ body {
 .top-subtitle { color: var(--muted); font-size: 12px; }
 .chat-sidebar-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
 .new-chat-btn { white-space: nowrap; }
+.new-chat-btn:disabled { opacity: .45; cursor: not-allowed; }
 .chat-list { display: flex; flex-direction: column; gap: 4px; max-height: 48vh; overflow-y: auto; margin-bottom: 12px; }
 .chat-row { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .chat-item { flex: 1 1 auto; min-width: 0; padding: 8px 9px; overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; color: #aeb6c2; background: transparent; border: 1px solid transparent; border-radius: 7px; font: inherit; font-size: 12px; cursor: pointer; }
@@ -695,6 +696,7 @@ function makeMessage(role, content, index) {
 }
 
 function renderHistory() {
+    newChatBtn.disabled = busy || history.length === 0;
     messagesEl.replaceChildren();
     if (!history.length) {
         messagesEl.appendChild(welcomeEl);
@@ -722,6 +724,7 @@ function cancelEdit() {
 
 function setBusy(value) {
     busy = value;
+    newChatBtn.disabled = value || history.length === 0;
     sendBtn.disabled = value;
     promptEl.disabled = value;
     stateLabel.textContent = value ? "Responding…" : "Ready";
@@ -993,7 +996,8 @@ async function selectChat(chatId) {
 }
 
 async function createNewChat() {
-    if (busy) return;
+    // A blank conversation is already open; do not create another one.
+    if (busy || history.length === 0) return;
     try {
         const response = await fetch("/chats/new", { method: "POST" });
         const data = await response.json();
@@ -1076,6 +1080,20 @@ def chats_route():
 
 @app.post("/chats/new")
 def new_chat_route():
+    # Reuse an already-open blank chat instead of accumulating empty rows.
+    active_chat_id = session.get("chat_id")
+    if active_chat_id:
+        with database_lock, database_connection() as connection:
+            row = connection.execute(
+                "SELECT messages FROM conversations WHERE chat_id = ?", (active_chat_id,)
+            ).fetchone()
+        if row is not None and not json.loads(row["messages"]):
+            return jsonify({
+                "chat_id": active_chat_id,
+                "title": "New chat",
+                "history": [],
+            })
+
     chat_id = create_chat()
     session["chat_id"] = chat_id
     return jsonify({"chat_id": chat_id, "title": "New chat", "history": []})
