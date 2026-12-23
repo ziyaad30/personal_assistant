@@ -4,8 +4,10 @@ import logging
 import os
 import re
 import secrets
+import tempfile
 import threading
 import unicodedata
+import wave
 from pathlib import Path
 
 import nltk
@@ -21,6 +23,7 @@ from pocket_tts import TTSModel
 
 BASE_DIR = Path(__file__).resolve().parent
 VOICE_PATH = Path(os.environ.get("TTS_VOICE_PATH", BASE_DIR / "miles_4.safetensors"))
+OUTPUT_PATH = Path(os.environ.get("TTS_OUTPUT_PATH", BASE_DIR / "output.wav"))
 
 API_URL = "https://api.photoready.ai/chat/v1/completions"
 API_MODEL = os.environ.get("CHAT_MODEL", "meta-llama/llama-3.3-70b-instruct")
@@ -217,7 +220,13 @@ def speech_chunks(sentence):
 # Chat completion streaming
 # ---------------------------------------------------------------------
 
-def stream_assistant_reply(prompt, edit_index=None):
+def write_audio_to_wav(wav_file, audio_bytes):
+    samples = np.frombuffer(audio_bytes, dtype="<f4")
+    pcm16 = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2")
+    wav_file.writeframesraw(pcm16.tobytes())
+
+
+def stream_assistant_reply(prompt, edit_index=None, wav_file=None):
     # Work on a copy so a failed API request does not destroy the existing branch.
     stored_history = get_session_messages()
     history = list(stored_history)
@@ -297,6 +306,7 @@ def stream_assistant_reply(prompt, edit_index=None):
                     complete, speech_buffer = split_complete_sentences(speech_buffer)
                     for sentence in complete:
                         for audio_bytes in speech_chunks(sentence):
+                            write_audio_to_wav(wav_file, audio_bytes)
                             if first_audio:
                                 yield sse_event("audio_start", sample_rate=SAMPLE_RATE)
                                 first_audio = False
@@ -309,6 +319,7 @@ def stream_assistant_reply(prompt, edit_index=None):
             if speech_buffer.strip():
                 for sentence in split_complete_sentences(speech_buffer, final=True)[0]:
                     for audio_bytes in speech_chunks(sentence):
+                        write_audio_to_wav(wav_file, audio_bytes)
                         if first_audio:
                             yield sse_event("audio_start", sample_rate=SAMPLE_RATE)
                             first_audio = False
@@ -326,13 +337,16 @@ def stream_assistant_reply(prompt, edit_index=None):
         del history[:-MAX_HISTORY]
         stored_history[:] = history
         yield sse_event("done", history=history)
+        return True
 
     except requests.RequestException as exc:
         app.logger.warning("Chat API request failed: %s", exc)
         yield sse_event("error", message=f"Chat API request failed: {exc}")
+        return False
     except Exception as exc:
         app.logger.exception("Chat response failed.")
         yield sse_event("error", message=str(exc))
+        return False
 
 
 # ---------------------------------------------------------------------
@@ -726,6 +740,8 @@ async function sendMessage() {
                     throw new Error(event.message || "The assistant could not complete the response.");
                 } else if (event.type === "done") {
                     history = event.history || [];
+                } else if (event.type === "saved") {
+                    stateLabel.textContent = "Audio saved";
                 }
             }
         }
@@ -810,9 +826,34 @@ def chat_route():
         return jsonify({"error": "The assistant is already responding. Please wait."}), 409
 
     def generate():
+        file_descriptor, temporary_name = tempfile.mkstemp(
+            prefix=".output_",
+            suffix=".tmp.wav",
+            dir=str(OUTPUT_PATH.parent),
+        )
+        os.close(file_descriptor)
+        temporary_wav = Path(temporary_name)
+
         try:
-            yield from stream_assistant_reply(prompt.strip(), edit_index)
+            OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+            succeeded = False
+            frame_count = 0
+
+            with wave.open(str(temporary_wav), "wb") as wav_file:
+                wav_file.setnchannels(1)
+                wav_file.setsampwidth(2)
+                wav_file.setframerate(SAMPLE_RATE)
+                succeeded = yield from stream_assistant_reply(
+                    prompt.strip(), edit_index, wav_file
+                )
+                frame_count = wav_file.getnframes()
+
+            if succeeded and frame_count > 0:
+                os.replace(temporary_wav, OUTPUT_PATH)
+                app.logger.info("Saved assistant speech to %s", OUTPUT_PATH)
+                yield sse_event("saved", filename=OUTPUT_PATH.name)
         finally:
+            temporary_wav.unlink(missing_ok=True)
             tts_lock.release()
 
     return Response(
