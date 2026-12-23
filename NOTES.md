@@ -29,7 +29,10 @@ The previous standalone Pocket TTS page is being replaced by the chat applicatio
 - [x] Preserved the earlier `output.wav` behavior: spoken audio is written to a temporary WAV and replaces the previous output only after a complete successful response.
 - [x] Prepare the temporary WAV before starting the HTTP stream; return a diagnostic JSON error if setup fails, and report unexpected streaming/output failures as SSE errors.
 - [x] Wrap the `/chat` SSE generator with Flask `stream_with_context()` because it reads the browser's session while the response is being consumed.
-- [x] Added per-browser in-memory chat history.
+- [x] Added SQLite-backed chat history that survives page reloads and app restarts.
+- [x] Added a sidebar chat list, New Chat action, and conversation switching.
+- [x] Load the active conversation before enabling Send so edit indexes match the server history.
+- [x] Added a system instruction against exclamation marks and a TTS punctuation fallback.
 - [x] Added editing of previous user messages. Editing truncates that user message's previous answer and every later message, then requests a replacement answer.
 - [x] Made edits transactional: if the replacement API request fails, the previous conversation branch is restored instead of being lost.
 - [x] Added a single-response lock because the Pocket TTS model instance is shared.
@@ -54,6 +57,7 @@ The previous standalone Pocket TTS page is being replaced by the chat applicatio
 - [ ] Verify spoken audio starts sentence-by-sentence before the full reply has completed.
 - [ ] Verify `output.wav` is replaced after a successful spoken response and preserved after a failed or interrupted response.
 - [ ] Verify multiple sentences, abbreviations, and names containing initials (for example, `Alexander G. Bell`).
+- [ ] Verify saved conversations appear in the sidebar after reload and app restart; verify New Chat and switching between chats.
 - [ ] Edit an earlier user message and verify its old assistant reply and every later message disappear and are replaced.
 - [ ] Verify a failed API request is shown in the UI and does not append a false assistant answer.
 - [ ] Verify two simultaneous send attempts are rejected cleanly while one response is active.
@@ -61,7 +65,7 @@ The previous standalone Pocket TTS page is being replaced by the chat applicatio
 
 ## Known limitations / follow-up work
 
-- Chat history is held in process memory. It is not persisted to disk and is cleared when the Flask process restarts.
+- Chat history is stored in `assistant_chats.sqlite3` beside the application by default. Override with `CHAT_DATABASE_PATH` if desired.
 - The PhotoReady request headers must remain exactly as supplied by the user. Do not add Authorization headers or API-key handling unless the user explicitly requests it.
 - The current implementation serializes chat responses because speech uses one shared Pocket TTS model. This is intentional for stability.
 - Browser audio streaming and actual GPU synthesis have not yet been runtime-tested in this environment.
