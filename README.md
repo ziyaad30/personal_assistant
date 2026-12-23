@@ -42,10 +42,9 @@ Open [http://127.0.0.1:7000](http://127.0.0.1:7000).
 | `FLASK_HOST` | `127.0.0.1` | Flask bind address |
 | `FLASK_PORT` | `7000` | Flask port |
 | `CHAT_MODEL` | `meta-llama/llama-3.3-70b-instruct` | Chat model |
-| `PHOTO_READY_API_KEY` | unset | Optional Bearer token, if your API account requires one |
 | `FLASK_SECRET_KEY` | random per process | Flask session-cookie signing key |
 
-The API endpoint and conversational system prompt are defined in `assistant_app.py`. The app uses the supplied PhotoReady request format and does not assume an API key is required.
+The API endpoint, exact request headers, and conversational system prompt are defined in `assistant_app.py`. The request headers match the supplied client code; no additional authentication header is added.
 
 ## Notes
 
