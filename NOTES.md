@@ -30,7 +30,7 @@ The previous standalone Pocket TTS page is being replaced by the chat applicatio
 - [x] Added editing of previous user messages. Editing truncates that user message's previous answer and every later message, then requests a replacement answer.
 - [x] Made edits transactional: if the replacement API request fails, the previous conversation branch is restored instead of being lost.
 - [x] Added a single-response lock because the Pocket TTS model instance is shared.
-- [x] Added optional `PHOTO_READY_API_KEY`, `CHAT_MODEL`, `TTS_VOICE_PATH`, `TTS_OUTPUT_PATH`, `TTS_DEVICE`, `FLASK_HOST`, `FLASK_PORT`, and `FLASK_SECRET_KEY` environment settings.
+- [x] Added optional `CHAT_MODEL`, `TTS_VOICE_PATH`, `TTS_OUTPUT_PATH`, `TTS_DEVICE`, `FLASK_HOST`, `FLASK_PORT`, and `FLASK_SECRET_KEY` environment settings.
 - [x] Added `requests` to requirements.
 - [x] Kept voice/model files out of Git.
 
@@ -59,7 +59,7 @@ The previous standalone Pocket TTS page is being replaced by the chat applicatio
 ## Known limitations / follow-up work
 
 - Chat history is held in process memory. It is not persisted to disk and is cleared when the Flask process restarts.
-- The supplied API example did not include authentication. An optional Bearer token environment variable is supported, but confirm whether the PhotoReady account requires it.
+- The PhotoReady request headers must remain exactly as supplied by the user. Do not add Authorization headers or API-key handling unless the user explicitly requests it.
 - The current implementation serializes chat responses because speech uses one shared Pocket TTS model. This is intentional for stability.
 - Browser audio streaming and actual GPU synthesis have not yet been runtime-tested in this environment.
 - [ ] Verify edit rollback in the browser when the upstream API request fails.
