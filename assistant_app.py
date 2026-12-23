@@ -273,6 +273,11 @@ INITIAL_MARKER = "ZZZINITIALDOTTOKENZZZ"
 
 
 def clean_text_for_tts(text):
+    # Remove source code from the speech-only copy. The original Markdown
+    # remains unchanged for display in the chat.
+    text = re.sub(r"(?s)```.*?(?:```|$)", " ", text)
+    text = re.sub(r"`[^`]*`", " ", text)
+
     def uppercase_emphasis(match):
         return match.group(1).upper()
 
@@ -293,6 +298,10 @@ def clean_text_for_tts(text):
 
 def split_complete_sentences(buffer, final=False):
     """Split sentences while retaining protected initials across stream chunks."""
+    # Hold the buffer until a streamed fenced code block is complete. This
+    # prevents individual source-code lines from being sent to TTS.
+    if buffer.count("```") % 2 == 1:
+        return [], buffer
     # Keep the marker in the unfinished remainder. Restoring it on every call
     # would expose "G." again if the next API chunk starts with " Bell".
     protected = re.sub(
