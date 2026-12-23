@@ -6,6 +6,7 @@ import re
 import secrets
 import sqlite3
 import tempfile
+from contextlib import contextmanager
 import threading
 import unicodedata
 import wave
@@ -66,10 +67,18 @@ app.logger.setLevel(logging.INFO)
 database_lock = threading.Lock()
 
 
+@contextmanager
 def database_connection():
     connection = sqlite3.connect(DATABASE_PATH, timeout=30)
     connection.row_factory = sqlite3.Row
-    return connection
+    try:
+        yield connection
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 def initialize_database():
@@ -153,7 +162,7 @@ def get_chat_history(chat_id=None):
 def save_chat_history(chat_id, messages, first_prompt=None):
     import time
     now = time.time()
-    title = (first_prompt or "").strip().replace("\\n", " ")[:60] or "New chat"
+    title = (first_prompt or "").strip().replace("\n", " ")[:60] or "New chat"
     with database_lock, database_connection() as connection:
         connection.execute(
             """UPDATE conversations
