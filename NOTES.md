@@ -28,6 +28,7 @@ The previous standalone Pocket TTS page is being replaced by the chat applicatio
 - [x] Initialize the browser AudioContext synchronously on Send to satisfy browser autoplay/user-gesture restrictions.
 - [x] Preserved the earlier `output.wav` behavior: spoken audio is written to a temporary WAV and replaces the previous output only after a complete successful response.
 - [x] Prepare the temporary WAV before starting the HTTP stream; return a diagnostic JSON error if setup fails, and report unexpected streaming/output failures as SSE errors.
+- [x] Wrap the `/chat` SSE generator with Flask `stream_with_context()` because it reads the browser's session while the response is being consumed.
 - [x] Added per-browser in-memory chat history.
 - [x] Added editing of previous user messages. Editing truncates that user message's previous answer and every later message, then requests a replacement answer.
 - [x] Made edits transactional: if the replacement API request fails, the previous conversation branch is restored instead of being lost.
