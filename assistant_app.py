@@ -218,7 +218,9 @@ def speech_chunks(sentence):
 # ---------------------------------------------------------------------
 
 def stream_assistant_reply(prompt, edit_index=None):
-    history = get_session_messages()
+    # Work on a copy so a failed API request does not destroy the existing branch.
+    stored_history = get_session_messages()
+    history = list(stored_history)
 
     if edit_index is not None:
         if not isinstance(edit_index, int) or edit_index < 0 or edit_index >= len(history):
@@ -227,7 +229,7 @@ def stream_assistant_reply(prompt, edit_index=None):
         if history[edit_index].get("role") != "user":
             yield sse_event("error", message="Only your own messages can be edited.")
             return
-        # Editing a past user message discards that message's old answer and everything after it.
+        # The replacement branch is committed only after the new answer succeeds.
         del history[edit_index:]
 
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
@@ -322,6 +324,7 @@ def stream_assistant_reply(prompt, edit_index=None):
         history.append({"role": "user", "content": prompt})
         history.append({"role": "assistant", "content": assistant_text})
         del history[:-MAX_HISTORY]
+        stored_history[:] = history
         yield sse_event("done", history=history)
 
     except requests.RequestException as exc:
@@ -647,6 +650,7 @@ async function sendMessage() {
     errorEl.textContent = "";
     stopSpeech();
     const currentEdit = editingIndex;
+    const previousHistory = history.slice();
 
     if (currentEdit !== null) {
         history = history.slice(0, currentEdit);
@@ -736,10 +740,17 @@ async function sendMessage() {
     } catch (error) {
         console.error(error);
         errorEl.textContent = error.message;
+        // Restore the original branch if an edited request fails.
+        if (currentEdit !== null) {
+            history = previousHistory;
+            renderHistory();
+        } else if (!assistantText) {
+            renderHistory();
+        } else {
+            assistantBody.textContent = assistantText;
+        }
         // Keep the user's text available if the request failed.
         promptEl.value = prompt;
-        if (!assistantText) renderHistory();
-        else assistantBody.textContent = assistantText;
     } finally {
         setBusy(false);
         if (audioContext && audioContext.state !== "closed") {
