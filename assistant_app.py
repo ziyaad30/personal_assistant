@@ -256,16 +256,15 @@ def clean_text_for_tts(text):
 
 
 def split_complete_sentences(buffer, final=False):
-    """Split sentences without treating personal-name initials as sentence endings."""
-    # Protect initials only when another initial or a capitalised name token
-    # follows. Handles "Alexander G. Bell" and "J. R. R. Tolkien" while
-    # leaving ordinary sentence endings such as "I. Think about it" intact.
+    """Split sentences while retaining protected initials across stream chunks."""
+    # Keep the marker in the unfinished remainder. Restoring it on every call
+    # would expose "G." again if the next API chunk starts with " Bell".
     protected = re.sub(
-        r"(?<!\w)([A-Z])\.(?=\s+(?:[A-Z]\. |[A-Z][a-z]))",
+        r"(?<!\\w)([A-Z])\\.(?=\\s|$)",
         lambda match: match.group(1) + INITIAL_MARKER,
         buffer,
     )
-    pieces = re.split(r"(?<=[.!?])\s+", protected)
+    pieces = re.split(r"(?<=[.!?])\\s+", protected)
     if final:
         complete, remainder = pieces, ""
     elif len(pieces) > 1:
@@ -277,9 +276,9 @@ def split_complete_sentences(buffer, final=False):
         item.replace(INITIAL_MARKER, ".").strip()
         for item in complete if item.strip()
     ]
-    remainder = remainder.replace(INITIAL_MARKER, ".")
+    if final:
+        remainder = remainder.replace(INITIAL_MARKER, ".")
     return complete, remainder
-
 
 def speech_chunks(sentence):
     cleaned = clean_text_for_tts(sentence)
