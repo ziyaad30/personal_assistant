@@ -429,7 +429,7 @@ body {
 textarea {
     display: block; width: 100%; min-height: 58px; max-height: 190px; resize: vertical;
     padding: 4px 5px; color: var(--text); background: transparent; border: 0; outline: 0;
-    font: 15px/1.55 inherit;
+    font-family: inherit; font-size: 15px; line-height: 1.55;
 }
 textarea::placeholder { color: #7f8792; }
 .composer-tools { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
