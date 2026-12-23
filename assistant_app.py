@@ -879,7 +879,7 @@ function makeMessage(role, content, index) {
 }
 
 function renderHistory() {
-    newChatBtn.disabled = busy || history.length === 0;
+    newChatBtn.disabled = busy || chatActionBusy || history.length === 0;
     messagesEl.replaceChildren();
     if (!history.length) {
         messagesEl.appendChild(welcomeEl);
@@ -1117,6 +1117,7 @@ function renderChatList(chats) {
 
 function setChatActionBusy(value) {
     chatActionBusy = value;
+    newChatBtn.disabled = busy || chatActionBusy || history.length === 0;
     renderChatList();
     if (value) stateLabel.textContent = "Updating chats…";
     else if (!busy) stateLabel.textContent = "Ready";
@@ -1153,7 +1154,7 @@ async function deleteChat(chatId, title) {
         if (!response.ok) throw new Error(data.error || "Could not delete that chat.");
 
         // The server atomically selects or creates the replacement chat.
-        if (chatId === activeChatId) {
+        if (chatId === activeChatId && data.active_chat) {
             activeChatId = data.active_chat.chat_id;
             history = data.active_chat.history || [];
             chatTitleEl.textContent = "/ " + (data.active_chat.title || "New conversation");
@@ -1161,10 +1162,8 @@ async function deleteChat(chatId, title) {
             cancelEdit();
             renderHistory();
         }
-        await refreshChatList();
     } catch (error) {
         errorEl.textContent = error.message;
-        await refreshChatList();
     } finally {
         setChatActionBusy(false);
         await refreshChatList();
@@ -1320,43 +1319,47 @@ def delete_chat_route():
         if cursor.rowcount == 0:
             return jsonify({"error": "That conversation could not be found."}), 404
 
-        # Keep the browser session valid. If its active chat was deleted,
+        # Keep the browser session valid. If its active chat no longer exists,
         # select the newest remaining conversation, or create one if none remain.
-        active_chat = None
-        if session.get("chat_id") == chat_id:
+        active_id = session.get("chat_id")
+        row = connection.execute(
+            "SELECT chat_id, title, messages FROM conversations WHERE chat_id = ?",
+            (active_id,),
+        ).fetchone() if active_id else None
+
+        if row is None:
             row = connection.execute(
                 """SELECT chat_id, title, messages
                    FROM conversations ORDER BY updated_at DESC LIMIT 1"""
             ).fetchone()
 
-            if row is None:
-                replacement_id = secrets.token_urlsafe(24)
-                now = time.time()
-                connection.execute(
-                    """INSERT INTO conversations
-                       (chat_id, title, messages, created_at, updated_at)
-                       VALUES (?, 'New chat', '[]', ?, ?)""",
-                    (replacement_id, now, now),
-                )
-                active_chat = {
-                    "chat_id": replacement_id,
-                    "title": "New chat",
-                    "history": [],
-                }
-            else:
-                active_chat = {
-                    "chat_id": row["chat_id"],
-                    "title": row["title"],
-                    "history": json.loads(row["messages"]),
-                }
+        if row is None:
+            replacement_id = secrets.token_urlsafe(24)
+            now = time.time()
+            connection.execute(
+                """INSERT INTO conversations
+                   (chat_id, title, messages, created_at, updated_at)
+                   VALUES (?, 'New chat', '[]', ?, ?)""",
+                (replacement_id, now, now),
+            )
+            active_chat = {
+                "chat_id": replacement_id,
+                "title": "New chat",
+                "history": [],
+            }
+        else:
+            active_chat = {
+                "chat_id": row["chat_id"],
+                "title": row["title"],
+                "history": json.loads(row["messages"]),
+            }
 
-            session["chat_id"] = active_chat["chat_id"]
+        session["chat_id"] = active_chat["chat_id"]
 
     return jsonify({
         "ok": True,
         "deleted_chat_id": chat_id,
         "active_chat": active_chat,
-        "chats": list_chats(),
     })
 
 
