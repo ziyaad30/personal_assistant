@@ -54,8 +54,6 @@ HEADERS = {
     "Content-Type": "application/json",
     "Accept": "text/event-stream",
 }
-if os.environ.get("PHOTO_READY_API_KEY"):
-    HEADERS["Authorization"] = f"Bearer {os.environ['PHOTO_READY_API_KEY']}"
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
