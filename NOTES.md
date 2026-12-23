@@ -25,6 +25,7 @@ The previous standalone Pocket TTS page is being replaced by the chat applicatio
 - [x] Added Pocket TTS speech generation for completed sentences while the assistant response is streaming.
 - [x] Reused the existing Pocket TTS configuration: CUDA by default, temperature 0.7, sampler decode steps 5, EOS threshold -3.0, frames after EOS 5, voice state `miles_4.safetensors`.
 - [x] Added browser playback through the Web Audio API.
+- [x] Initialize the browser AudioContext synchronously on Send to satisfy browser autoplay/user-gesture restrictions.
 - [x] Preserved the earlier `output.wav` behavior: spoken audio is written to a temporary WAV and replaces the previous output only after a complete successful response.
 - [x] Added per-browser in-memory chat history.
 - [x] Added editing of previous user messages. Editing truncates that user message's previous answer and every later message, then requests a replacement answer.
