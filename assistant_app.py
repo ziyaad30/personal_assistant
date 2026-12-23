@@ -826,6 +826,7 @@ def chat_route():
         return jsonify({"error": "The assistant is already responding. Please wait."}), 409
 
     def generate():
+        OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
         file_descriptor, temporary_name = tempfile.mkstemp(
             prefix=".output_",
             suffix=".tmp.wav",
@@ -835,7 +836,6 @@ def chat_route():
         temporary_wav = Path(temporary_name)
 
         try:
-            OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
             succeeded = False
             frame_count = 0
 
