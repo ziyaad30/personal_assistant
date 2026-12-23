@@ -1006,7 +1006,43 @@ def index():
 
 @app.get("/history")
 def history_route():
-    return jsonify({"history": get_session_messages()})
+    chat_id = get_active_chat_id()
+    history = get_chat_history(chat_id)
+    chats = {item["chat_id"]: item for item in list_chats()}
+    title = chats.get(chat_id, {}).get("title", "New chat")
+    return jsonify({"chat_id": chat_id, "title": title, "history": history})
+
+
+@app.get("/chats")
+def chats_route():
+    return jsonify({"chats": list_chats()})
+
+
+@app.post("/chats/new")
+def new_chat_route():
+    chat_id = create_chat()
+    session["chat_id"] = chat_id
+    return jsonify({"chat_id": chat_id, "title": "New chat", "history": []})
+
+
+@app.post("/chats/select")
+def select_chat_route():
+    data = request.get_json(silent=True) or {}
+    chat_id = data.get("chat_id")
+    if not isinstance(chat_id, str) or not chat_id:
+        return jsonify({"error": "Invalid chat selection."}), 400
+    with database_lock, database_connection() as connection:
+        row = connection.execute(
+            "SELECT title, messages FROM conversations WHERE chat_id = ?", (chat_id,)
+        ).fetchone()
+    if row is None:
+        return jsonify({"error": "That conversation could not be found."}), 404
+    session["chat_id"] = chat_id
+    return jsonify({
+        "chat_id": chat_id,
+        "title": row["title"],
+        "history": json.loads(row["messages"]),
+    })
 
 
 @app.post("/chat")
@@ -1092,8 +1128,8 @@ def chat_route():
 def clear_chat():
     chat_id = session.get("chat_id")
     if chat_id:
-        with chat_sessions_lock:
-            chat_sessions.pop(chat_id, None)
+        with database_lock, database_connection() as connection:
+            connection.execute("DELETE FROM conversations WHERE chat_id = ?", (chat_id,))
     session.pop("chat_id", None)
     return jsonify({"ok": True})
 
