@@ -256,9 +256,12 @@ def clean_text_for_tts(text):
 
 
 def split_complete_sentences(buffer, final=False):
-    """Return complete sentences while protecting initials such as 'G. Bell'."""
+    """Split sentences without treating personal-name initials as sentence endings."""
+    # Protect initials only when another initial or a capitalised name token
+    # follows. Handles "Alexander G. Bell" and "J. R. R. Tolkien" while
+    # leaving ordinary sentence endings such as "I. Think about it" intact.
     protected = re.sub(
-        r"(?<!\w)([A-Z])\.(?=\s)",
+        r"(?<!\w)([A-Z])\.(?=\s+(?:[A-Z]\. |[A-Z][a-z]))",
         lambda match: match.group(1) + INITIAL_MARKER,
         buffer,
     )
